@@ -16,6 +16,7 @@ from mixfont.errors import (
     MixfontTimeoutError,
 )
 
+__version__ = "0.2.0"
 DEFAULT_BASE_URL = "https://api.mixfont.com/v1"
 DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
 DEFAULT_WAIT_TIMEOUT_SECONDS = 10 * 60.0
@@ -50,7 +51,7 @@ class Mixfont:
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {
             "Accept": "application/json",
-            "User-Agent": "mixfont-python/0.1.0",
+            "User-Agent": f"mixfont-python/{__version__}",
             "x-api-key": self._api_key,
         }
 
@@ -89,6 +90,8 @@ class GenerationsClient:
         prompt: Optional[str] = None,
         image_url: Optional[str] = None,
         glyph_set: Optional[str] = None,
+        font_type: Optional[str] = None,
+        quality: Optional[str] = None,
     ) -> JsonObject:
         has_prompt = _has_text(prompt)
         has_image_url = _has_text(image_url)
@@ -107,6 +110,10 @@ class GenerationsClient:
 
         if glyph_set is not None:
             body["glyph_set"] = glyph_set
+        if font_type is not None:
+            body["font_type"] = font_type
+        if quality is not None:
+            body["quality"] = quality
 
         return self._client._request("POST", path, body=body)
 

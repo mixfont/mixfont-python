@@ -1,4 +1,4 @@
-from mixfont.client import Mixfont
+from mixfont.client import Mixfont, __version__ as __version__
 from mixfont.errors import (
     MixfontAPIError,
     MixfontError,
@@ -6,8 +6,6 @@ from mixfont.errors import (
     MixfontGenerationError,
     MixfontTimeoutError,
 )
-
-__version__ = "0.1.0"
 
 __all__ = [
     "Mixfont",
