@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -16,7 +16,7 @@ from mixfont.errors import (
     MixfontTimeoutError,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 DEFAULT_BASE_URL = "https://api.mixfont.com/v1"
 DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
 DEFAULT_WAIT_TIMEOUT_SECONDS = 10 * 60.0
@@ -40,6 +40,7 @@ class Mixfont:
         self._base_url = DEFAULT_BASE_URL
         self._timeout = timeout
         self.generations = GenerationsClient(self)
+        self.svg = SvgClient(self)
 
     def _request(
         self,
@@ -47,12 +48,12 @@ class Mixfont:
         path: str,
         *,
         body: Optional[JsonObject] = None,
-    ) -> JsonObject:
+        svg: bool = False,
+    ) -> Any:
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {
-            "Accept": "application/json",
+            "Accept": "image/svg+xml" if svg else "application/json",
             "User-Agent": f"mixfont-python/{__version__}",
-            "x-api-key": self._api_key,
         }
 
         if data is not None:
@@ -65,9 +66,11 @@ class Mixfont:
             method=method,
         )
 
+        request.add_unredirected_header("x-api-key", self._api_key)
+
         try:
             with urlopen(request, timeout=self._timeout) as response:
-                return _read_json_body(response)
+                return response.read() if svg else _read_json_body(response)
         except HTTPError as error:
             body_data = _read_json_body(error)
             raise MixfontAPIError(
@@ -80,9 +83,66 @@ class Mixfont:
             raise MixfontError(f"Mixfont request failed: {error.reason}") from error
 
 
-class GenerationsClient:
+class _GenerationPoller:
+    _failure_message: str
+    _path: str
+
     def __init__(self, client: Mixfont) -> None:
         self._client = client
+
+    def get(self, generation_id: str) -> JsonObject:
+        identifier = quote(_normalize_generation_id(generation_id), safe="")
+        return self._client._request("GET", f"{self._path}/{identifier}")
+
+    def wait(
+        self,
+        generation_id: str,
+        *,
+        interval_seconds: float = DEFAULT_WAIT_INTERVAL_SECONDS,
+        timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+    ) -> JsonObject:
+        _validate_positive_number(interval_seconds, "interval_seconds")
+        _validate_positive_number(timeout_seconds, "timeout_seconds")
+
+        started_at = time.monotonic()
+        last_generation: Optional[JsonObject] = None
+
+        while time.monotonic() - started_at <= timeout_seconds:
+            last_generation = self.get(generation_id)
+            status = last_generation.get("status")
+
+            if status == "succeeded":
+                return last_generation
+
+            if status == "failed":
+                raise MixfontGenerationError(
+                    last_generation.get("error") or self._failure_message,
+                    generation=last_generation,
+                )
+
+            if status == "cancelled":
+                raise MixfontGenerationCancelledError(
+                    "Font generation was cancelled.",
+                    generation=last_generation,
+                )
+
+            elapsed_seconds = time.monotonic() - started_at
+            remaining_seconds = timeout_seconds - elapsed_seconds
+
+            if remaining_seconds <= 0:
+                break
+
+            time.sleep(min(interval_seconds, remaining_seconds))
+
+        raise MixfontTimeoutError(
+            f"Timed out waiting for Mixfont generation {generation_id}.",
+            generation=last_generation,
+        )
+
+
+class GenerationsClient(_GenerationPoller):
+    _path = "/font-generations"
+    _failure_message = "Font generation failed."
 
     def create(
         self,
@@ -117,58 +177,34 @@ class GenerationsClient:
 
         return self._client._request("POST", path, body=body)
 
-    def get(self, generation_id: str) -> JsonObject:
-        generation_id = _normalize_generation_id(generation_id)
 
-        return self._client._request(
-            "GET",
-            f"/font-generations/{quote(generation_id, safe='')}",
-        )
+class SvgClient(_GenerationPoller):
+    _path = "/svg"
+    _failure_message = "SVG generation failed."
 
-    def wait(
+    def create(
         self,
-        generation_id: str,
         *,
-        interval_seconds: float = DEFAULT_WAIT_INTERVAL_SECONDS,
-        timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        prompt: str,
+        quality: Optional[str] = None,
+        aspect_ratio: Optional[str] = None,
+        reference_images: Optional[Sequence[str]] = None,
     ) -> JsonObject:
-        _validate_positive_number(interval_seconds, "interval_seconds")
-        _validate_positive_number(timeout_seconds, "timeout_seconds")
+        if not _has_text(prompt):
+            raise MixfontError("An SVG prompt is required.")
 
-        started_at = time.monotonic()
-        last_generation: Optional[JsonObject] = None
+        body: JsonObject = {"prompt": prompt}
+        if quality is not None:
+            body["quality"] = quality
+        if aspect_ratio is not None:
+            body["aspect_ratio"] = aspect_ratio
+        if reference_images is not None:
+            body["reference_images"] = reference_images
+        return self._client._request("POST", self._path, body=body)
 
-        while time.monotonic() - started_at <= timeout_seconds:
-            last_generation = self.get(generation_id)
-            status = last_generation.get("status")
-
-            if status == "succeeded":
-                return last_generation
-
-            if status == "failed":
-                raise MixfontGenerationError(
-                    last_generation.get("error") or "Font generation failed.",
-                    generation=last_generation,
-                )
-
-            if status == "cancelled":
-                raise MixfontGenerationCancelledError(
-                    "Font generation was cancelled.",
-                    generation=last_generation,
-                )
-
-            elapsed_seconds = time.monotonic() - started_at
-            remaining_seconds = timeout_seconds - elapsed_seconds
-
-            if remaining_seconds <= 0:
-                break
-
-            time.sleep(min(interval_seconds, remaining_seconds))
-
-        raise MixfontTimeoutError(
-            f"Timed out waiting for Mixfont generation {generation_id}.",
-            generation=last_generation,
-        )
+    def download(self, generation_id: str) -> bytes:
+        identifier = quote(_normalize_generation_id(generation_id), safe="")
+        return self._client._request("GET", f"{self._path}/{identifier}/download", svg=True)
 
 
 def _has_text(value: Optional[str]) -> bool:
